@@ -429,6 +429,61 @@ def test_residual_decomposition_trainer_uses_an_explicit_zero_latent_mean_path()
     assert "train_alr_mean_residual_gradient_cosine" in epoch_metrics
 
 
+def test_residual_decomposition_can_use_the_particle_sample_mean():
+    model = _RecordingALRModel()
+    bootstrap = DirichletFamilyBootstrap(
+        family_ids=["F001"], num_particles=2, seed=23
+    )
+    table = ReferenceDispersionTable(
+        family_ids=["F001"],
+        dispersion=torch.ones(1, 2, 1),
+        reference_mean=torch.zeros(1, 2, 1),
+        reference_mean_variance=torch.full((1, 2, 1), 0.01),
+    )
+    trainer = AnchoredLowRankFGNTrainer(
+        model=model,
+        n_epochs=1,
+        device="cpu",
+        fgn_noise_dim=1,
+        crps_n_samples=2,
+        num_particles=2,
+        family_bootstrap=bootstrap,
+        anchor_penalty_weight=0.0,
+        adapter_warmup_epochs=1,
+        target_normalizer=_IdentityNormalizer(),
+        reference_dispersion=table,
+        residual_decomposition_enabled=True,
+        residual_mean_mode="sample_mean",
+        use_progress_bar=False,
+    )
+    trainer.optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-3)
+    trainer.regularizer = None
+    trainer.epoch = 0
+    trainer._sample_common_latents = lambda **kwargs: torch.tensor(
+        [[[0.5]], [[-0.5]]], dtype=kwargs["dtype"]
+    )
+    sample = {
+        "x": torch.zeros(1, 1, 1),
+        "y": torch.zeros(1, 1, 1),
+        "input_geom": torch.zeros(1, 1, 2),
+        "latent_queries": torch.zeros(1, 1, 1, 2),
+        "output_queries": torch.zeros(1, 1, 2),
+        "family_id": ["F001"],
+        "time_index": torch.tensor([0]),
+    }
+    loss_fn = FloodMaskedCRPSLoss(
+        policy="legacy_full_domain",
+        base_loss=CRPSLoss(n_samples=2, reduction="mean"),
+    )
+
+    loss, metrics = trainer.train_one_batch(0, sample, loss_fn)
+
+    assert torch.isfinite(loss)
+    assert len(model.latent_calls) == 1
+    assert all(torch.count_nonzero(latent) > 0 for latent in model.latent_calls)
+    assert "alr_mean_mse_m2" in metrics
+
+
 class _IdentityNormalizer:
     def transform(self, values):
         return values
@@ -556,6 +611,69 @@ def test_residual_decomposition_ar_rollout_keeps_a_separate_mean_history():
     assert "alr_mean_mse_m2" in metrics
 
 
+def test_sample_mean_residual_rollout_uses_only_nested_member_histories():
+    model = _RecordingALRModel()
+    bootstrap = DirichletFamilyBootstrap(
+        family_ids=["F001"], num_particles=2, seed=30
+    )
+    table = ReferenceDispersionTable(
+        family_ids=["F001"],
+        dispersion=torch.ones(1, 3, 1),
+        reference_mean=torch.zeros(1, 3, 1),
+        reference_mean_variance=torch.full((1, 3, 1), 0.01),
+    )
+    trainer = AnchoredLowRankFGNTrainer(
+        model=model,
+        n_epochs=1,
+        device="cpu",
+        fgn_noise_dim=1,
+        crps_n_samples=2,
+        num_particles=2,
+        family_bootstrap=bootstrap,
+        anchor_penalty_weight=0.0,
+        adapter_warmup_epochs=1,
+        target_normalizer=_IdentityNormalizer(),
+        reference_dispersion=table,
+        residual_decomposition_enabled=True,
+        residual_mean_mode="sample_mean",
+        ar_rollout_steps=2,
+        ar_finetune_start_epoch=0,
+        use_progress_bar=False,
+    )
+    trainer.optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-3)
+    trainer.regularizer = None
+    trainer.epoch = 0
+    trainer._sample_common_latents = lambda **kwargs: torch.tensor(
+        [[[0.5]], [[-0.5]]], dtype=kwargs["dtype"]
+    )
+    sample = {
+        "x": torch.zeros(1, 1, 3),
+        "y": torch.zeros(1, 1, 1),
+        "static": torch.zeros(1, 1, 1),
+        "boundary": torch.zeros(1, 1, 1, 1),
+        "dynamic": torch.zeros(1, 1, 1, 1),
+        "target_sequence": torch.zeros(1, 2, 1, 1),
+        "boundary_sequence": torch.zeros(1, 2, 1, 1),
+        "structural_dry_mask": torch.zeros(1, 1, dtype=torch.bool),
+        "input_geom": torch.zeros(1, 1, 2),
+        "latent_queries": torch.zeros(1, 1, 1, 2),
+        "output_queries": torch.zeros(1, 1, 2),
+        "family_id": ["F001"],
+        "time_index": torch.tensor([0]),
+    }
+    loss_fn = FloodMaskedCRPSLoss(
+        policy="legacy_full_domain",
+        base_loss=CRPSLoss(n_samples=2, reduction="mean"),
+    )
+
+    loss, _ = trainer.train_one_batch(0, sample, loss_fn)
+
+    assert torch.isfinite(loss)
+    assert len(model.x_calls) == 2
+    assert all(call.shape[0] == 4 for call in model.x_calls)
+    assert all(torch.count_nonzero(latent) > 0 for latent in model.latent_calls)
+
+
 class _IndexedFamilies:
     sample_index = [
         ("F001_sim00", 1),
@@ -663,6 +781,91 @@ def test_alr_validation_selection_enforces_physical_rmse_noninferiority():
     assert torch.isfinite(torch.tensor(metrics["test_crps_unconstrained"]))
     assert metrics["test_rmse_gate_passed"] == 0.0
     assert metrics["test_crps"] == float("inf")
+
+
+def test_alr_validation_selection_also_enforces_rollout_rmse_noninferiority():
+    model = _RecordingALRModel()
+    bootstrap = DirichletFamilyBootstrap(
+        family_ids=["F001"], num_particles=2, seed=38
+    )
+    trainer = AnchoredLowRankFGNTrainer(
+        model=model,
+        n_epochs=1,
+        device="cpu",
+        fgn_noise_dim=1,
+        crps_n_samples=2,
+        eval_aleatory_samples=2,
+        num_particles=2,
+        family_bootstrap=bootstrap,
+        validation_rollout_steps=2,
+        rollout_rmse_noninferiority_margin=0.001,
+        deterministic_eval=True,
+        eval_seed=42,
+        use_progress_bar=False,
+    )
+    trainer.configure_selection_contract(
+        base_rmse=0.2,
+        base_rollout_rmse=0.1,
+    )
+    trainer.evaluate = lambda *args, **kwargs: {
+        "test_crps": 0.01,
+        "test_rmse": 0.2,
+        "test_alr_rollout_rmse": 0.102,
+    }
+
+    metrics = trainer.evaluate_all(
+        epoch=0,
+        eval_losses={},
+        test_loaders={"test": [object()]},
+    )
+
+    assert metrics["test_rmse_gate_passed"] == 1.0
+    assert metrics["test_rollout_rmse_gate_passed"] == 0.0
+    assert abs(metrics["test_rollout_rmse_delta_from_base"] - 0.002) < 1.0e-12
+    assert metrics["test_crps"] == float("inf")
+
+
+def test_alr_short_validation_rollout_uses_persistent_nested_feedback():
+    model = _RecordingALRModel()
+    bootstrap = DirichletFamilyBootstrap(
+        family_ids=["F001"], num_particles=2, seed=39
+    )
+    trainer = AnchoredLowRankFGNTrainer(
+        model=model,
+        n_epochs=1,
+        device="cpu",
+        fgn_noise_dim=1,
+        crps_n_samples=2,
+        eval_aleatory_samples=2,
+        num_particles=2,
+        family_bootstrap=bootstrap,
+        validation_rollout_steps=2,
+        target_normalizer=_IdentityNormalizer(),
+        use_progress_bar=False,
+    )
+    trainer._sample_common_latents = lambda **kwargs: torch.zeros(
+        2, 1, 1, dtype=kwargs["dtype"]
+    )
+    sample = {
+        "x": torch.zeros(1, 1, 3),
+        "y": torch.zeros(1, 1, 1),
+        "static": torch.zeros(1, 1, 1),
+        "boundary": torch.zeros(1, 1, 1, 1),
+        "dynamic": torch.zeros(1, 1, 1, 1),
+        "target_sequence": torch.zeros(1, 2, 1, 1),
+        "boundary_sequence": torch.zeros(1, 2, 1, 1),
+        "structural_dry_mask": torch.zeros(1, 1, dtype=torch.bool),
+        "input_geom": torch.zeros(1, 1, 2),
+        "latent_queries": torch.zeros(1, 1, 1, 2),
+        "output_queries": torch.zeros(1, 1, 2),
+        "family_id": ["F001"],
+    }
+
+    rollout_rmse = trainer._validation_rollout_rmse(sample)
+
+    torch.testing.assert_close(rollout_rmse, torch.tensor(0.2))
+    assert len(model.x_calls) == 2
+    assert model.x_calls[1][..., -1].unique().numel() == 2
 
 
 def test_alr_base_rmse_measurement_bypasses_adapters_and_restores_them():

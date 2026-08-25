@@ -602,11 +602,14 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         dispersion_penalty_weight: float = 0.0,
         dispersion_wet_thresholds: tuple[float, float] = DEFAULT_WET_THRESHOLDS,
         residual_decomposition_enabled: bool = False,
+        residual_mean_mode: str = "zero_latent",
         mean_loss_weight: float = 1.0,
         residual_crps_weight: float = 1.0,
         residual_monitor_samples: int = 32,
         residual_monitor_seed: int = 20260809,
         residual_gradient_probe_batches: int = 0,
+        validation_rollout_steps: int = 1,
+        rollout_rmse_noninferiority_margin: float | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -640,6 +643,11 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         self.water_depth_index = int(water_depth_index)
         self.reference_dispersion = reference_dispersion
         self.residual_decomposition_enabled = bool(residual_decomposition_enabled)
+        self.residual_mean_mode = str(residual_mean_mode).strip().lower()
+        if self.residual_mean_mode not in {"zero_latent", "sample_mean"}:
+            raise ValueError(
+                "residual_mean_mode must be 'zero_latent' or 'sample_mean'."
+            )
         self.mean_loss_weight = float(mean_loss_weight)
         self.residual_crps_weight = float(residual_crps_weight)
         self.residual_monitor_samples = int(residual_monitor_samples)
@@ -706,6 +714,15 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         if self.rmse_noninferiority_margin < 0:
             raise ValueError("RMSE non-inferiority margin must be nonnegative.")
         self.base_validation_rmse = float("nan")
+        self.validation_rollout_steps = max(1, int(validation_rollout_steps))
+        if rollout_rmse_noninferiority_margin is None:
+            rollout_rmse_noninferiority_margin = self.rmse_noninferiority_margin
+        self.rollout_rmse_noninferiority_margin = float(
+            rollout_rmse_noninferiority_margin
+        )
+        if self.rollout_rmse_noninferiority_margin < 0:
+            raise ValueError("Rollout RMSE non-inferiority margin must be nonnegative.")
+        self.base_validation_rollout_rmse = float("nan")
 
     def _seed_for_eval_batch(self, *, epoch, log_prefix, batch_idx):
         # Checkpoint selection must compare every epoch against the frozen base
@@ -716,7 +733,9 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
             batch_idx=batch_idx,
         )
 
-    def configure_selection_contract(self, *, base_rmse, margin=None):
+    def configure_selection_contract(
+        self, *, base_rmse, margin=None, base_rollout_rmse=None
+    ):
         value = float(base_rmse)
         if not torch.isfinite(torch.tensor(value)):
             raise ValueError("Frozen-base validation RMSE must be finite.")
@@ -726,6 +745,11 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
             if margin < 0:
                 raise ValueError("RMSE non-inferiority margin must be nonnegative.")
             self.rmse_noninferiority_margin = margin
+        if base_rollout_rmse is not None:
+            rollout_value = float(base_rollout_rmse)
+            if not torch.isfinite(torch.tensor(rollout_value)):
+                raise ValueError("Frozen-base rollout RMSE must be finite.")
+            self.base_validation_rollout_rmse = rollout_value
         model = _unwrap_model(self.model)
         stored = getattr(model, "anchored_low_rank_base_validation_rmse", None)
         if torch.is_tensor(stored):
@@ -761,7 +785,13 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
             if self.data_processor is not None:
                 self.data_processor.train(was_training)
         value = float(metrics["test_rmse"])
-        self.configure_selection_contract(base_rmse=value)
+        rollout_value = metrics.get("test_alr_rollout_rmse")
+        self.configure_selection_contract(
+            base_rmse=value,
+            base_rollout_rmse=(
+                None if rollout_value is None else float(rollout_value)
+            ),
+        )
         return value
 
     def evaluate_all(self, epoch, eval_losses, test_loaders):
@@ -792,7 +822,33 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
             loader_metrics[f"{loader_name}_crps_unconstrained"] = raw_crps
             loader_metrics[f"{loader_name}_rmse_delta_from_base"] = rmse_delta
             loader_metrics[f"{loader_name}_rmse_gate_passed"] = float(gate_passed)
-            if not gate_passed:
+            rollout_gate_passed = True
+            if self.validation_rollout_steps > 1:
+                rollout_key = f"{loader_name}_alr_rollout_rmse"
+                if rollout_key not in loader_metrics:
+                    raise KeyError(
+                        "Rollout-aware ALR selection requires alr_rollout_rmse."
+                    )
+                if not torch.isfinite(
+                    torch.tensor(self.base_validation_rollout_rmse)
+                ):
+                    raise RuntimeError(
+                        "Rollout-aware ALR selection requires a frozen-base rollout RMSE."
+                    )
+                rollout_delta = (
+                    float(loader_metrics[rollout_key])
+                    - self.base_validation_rollout_rmse
+                )
+                rollout_gate_passed = (
+                    rollout_delta <= self.rollout_rmse_noninferiority_margin
+                )
+                loader_metrics[
+                    f"{loader_name}_rollout_rmse_delta_from_base"
+                ] = rollout_delta
+                loader_metrics[
+                    f"{loader_name}_rollout_rmse_gate_passed"
+                ] = float(rollout_gate_passed)
+            if not (gate_passed and rollout_gate_passed):
                 loader_metrics[crps_key] = float("inf")
             all_metrics.update(loader_metrics)
         for name, total in self._residual_epoch_metric_sums.items():
@@ -1195,12 +1251,15 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
             aleatory_samples=self.crps_n_samples,
         )
         if self.residual_decomposition_enabled:
-            zero_latent = self._zero_latent_bank(
-                batch_size=int(sample["x"].shape[0]), dtype=sample["x"].dtype
-            )
-            mean_predictions = self._forward_nested_x(
-                sample, aleatory_samples=1, latent_bank=zero_latent
-            ).squeeze(1)
+            if self.residual_mean_mode == "sample_mean":
+                mean_predictions = predictions.mean(dim=1)
+            else:
+                zero_latent = self._zero_latent_bank(
+                    batch_size=int(sample["x"].shape[0]), dtype=sample["x"].dtype
+                )
+                mean_predictions = self._forward_nested_x(
+                    sample, aleatory_samples=1, latent_bank=zero_latent
+                ).squeeze(1)
             data_loss, mean_result, result, mean_variance = (
                 self._residual_decomposition_loss(
                     predictions,
@@ -1270,7 +1329,10 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         ).clone()
         mean_histories = None
         zero_latent_bank = None
-        if self.residual_decomposition_enabled:
+        if (
+            self.residual_decomposition_enabled
+            and self.residual_mean_mode == "zero_latent"
+        ):
             mean_histories = sample["dynamic"].unsqueeze(0).unsqueeze(0).expand(
                 self.num_particles,
                 1,
@@ -1309,12 +1371,15 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
                 latent_bank=latent_bank,
             )
             if self.residual_decomposition_enabled:
-                mean_predictions = self._forward_nested_ar_step(
-                    sample,
-                    histories=mean_histories,
-                    boundary=boundary,
-                    latent_bank=zero_latent_bank,
-                ).squeeze(1)
+                if self.residual_mean_mode == "sample_mean":
+                    mean_predictions = predictions.mean(dim=1)
+                else:
+                    mean_predictions = self._forward_nested_ar_step(
+                        sample,
+                        histories=mean_histories,
+                        boundary=boundary,
+                        latent_bank=zero_latent_bank,
+                    ).squeeze(1)
                 data_loss, mean_result, result, mean_variance = (
                     self._residual_decomposition_loss(
                         predictions,
@@ -1360,7 +1425,7 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
                 water_depth_index=self.water_depth_index,
             )
             histories = update_nested_history(histories, feedback)
-            if self.residual_decomposition_enabled:
+            if mean_histories is not None:
                 mean_feedback = clamp_nested_feedback(
                     mean_predictions.unsqueeze(1),
                     structural_dry_mask=sample.get("structural_dry_mask"),
@@ -1432,6 +1497,72 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         self.n_samples = int(getattr(self, "n_samples", 0)) + int(sample["y"].shape[0])
         return self._train_one_batch_single_step(idx, sample, training_loss)
 
+    def _validation_rollout_rmse(self, sample):
+        """Score a short persistent-latent rollout under deployment feedback."""
+        if self.validation_rollout_steps <= 1:
+            return None
+        target_sequence = sample.get("target_sequence")
+        boundary_sequence = sample.get("boundary_sequence")
+        if target_sequence is None or boundary_sequence is None:
+            raise KeyError(
+                "Rollout-aware validation requires target_sequence and boundary_sequence."
+            )
+        if target_sequence.dim() == 5:
+            target_sequence = target_sequence.squeeze(1)
+        if boundary_sequence.dim() == 5:
+            boundary_sequence = boundary_sequence.squeeze(1)
+        steps = min(self.validation_rollout_steps, int(target_sequence.shape[1]))
+        batch_size = int(sample["dynamic"].shape[0])
+        aleatory = int(self.eval_aleatory_samples)
+        histories = sample["dynamic"].unsqueeze(0).unsqueeze(0).expand(
+            self.num_particles,
+            aleatory,
+            *sample["dynamic"].shape,
+        ).clone()
+        boundary = sample["boundary"].clone()
+        latent_bank = self._sample_common_latents(
+            count=aleatory,
+            batch_size=batch_size,
+            dtype=sample["dynamic"].dtype,
+        )
+        squared_error_sum = target_sequence.new_zeros(())
+        active_count = target_sequence.new_zeros(())
+        dry = sample.get("structural_dry_mask")
+        for step in range(steps):
+            predictions = self._forward_nested_ar_step(
+                sample,
+                histories=histories,
+                boundary=boundary,
+                latent_bank=latent_bank,
+            )
+            mean_prediction = self._to_physical(predictions).mean(dim=(0, 1))
+            target = self._to_physical(target_sequence[:, step])
+            error = (mean_prediction - target).square()
+            active = torch.ones_like(error)
+            if dry is not None:
+                dry_tensor = torch.as_tensor(
+                    dry, device=error.device, dtype=torch.bool
+                )
+                while dry_tensor.ndim > 2 and dry_tensor.shape[-1] == 1:
+                    dry_tensor = dry_tensor.squeeze(-1)
+                if dry_tensor.ndim == 1:
+                    dry_tensor = dry_tensor.unsqueeze(0).expand(
+                        batch_size, error.shape[-2]
+                    )
+                active = active * (~dry_tensor).unsqueeze(-1).to(error.dtype)
+            squared_error_sum = squared_error_sum + (error * active).sum()
+            active_count = active_count + active.sum()
+            feedback = clamp_nested_feedback(
+                predictions,
+                structural_dry_mask=dry,
+                target_normalizer=self.target_normalizer,
+                water_depth_index=self.water_depth_index,
+            )
+            histories = update_nested_history(histories, feedback)
+            next_boundary = boundary_sequence[:, step : step + 1]
+            boundary = torch.cat([boundary[:, 1:], next_boundary], dim=1)
+        return (squared_error_sum / active_count.clamp_min(1.0)).sqrt()
+
     def eval_one_batch(self, sample, eval_losses, return_output=False):
         sample = self._prepare_sample(sample)
         batch_size = int(sample["y"].shape[0])
@@ -1443,12 +1574,6 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         target = sample["y"]
         monitor_losses = {}
         if self.residual_decomposition_enabled and self._residual_monitor_active:
-            zero_latent = self._zero_latent_bank(
-                batch_size=batch_size, dtype=sample["x"].dtype
-            )
-            mean_predictions = self._forward_nested_x(
-                sample, aleatory_samples=1, latent_bank=zero_latent
-            ).squeeze(1)
             monitor_latents = self._residual_monitor_latent_bank(
                 batch_size=batch_size, dtype=sample["x"].dtype
             )
@@ -1457,6 +1582,15 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
                 aleatory_samples=self.residual_monitor_samples,
                 latent_bank=monitor_latents,
             )
+            if self.residual_mean_mode == "sample_mean":
+                mean_predictions = monitor_predictions.mean(dim=1)
+            else:
+                zero_latent = self._zero_latent_bank(
+                    batch_size=batch_size, dtype=sample["x"].dtype
+                )
+                mean_predictions = self._forward_nested_x(
+                    sample, aleatory_samples=1, latent_bank=zero_latent
+                ).squeeze(1)
             mean_physical = self._to_physical(mean_predictions)
             monitor_physical = self._to_physical(monitor_predictions)
             target_physical = self._to_physical(target)
@@ -1569,6 +1703,9 @@ class AnchoredLowRankFGNTrainer(FGNTrainer):
         losses["alr_particle_correlation_mean"] = self._particle_correlation_mean(
             predictions
         )
+        rollout_rmse = self._validation_rollout_rmse(sample)
+        if rollout_rmse is not None:
+            losses["alr_rollout_rmse"] = rollout_rmse
         losses.update(monitor_losses)
         penalty = self._anchor_penalty()
         losses["alr_anchor_displacement_norm"] = penalty.sqrt()

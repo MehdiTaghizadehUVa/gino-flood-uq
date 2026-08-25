@@ -160,6 +160,22 @@ def _resolve_alr_config(config):
     )
     if rmse_margin < 0:
         raise ValueError("rmse_noninferiority_margin must be nonnegative.")
+    validation_rollout_steps = int(
+        _cfg_get(training_cfg, "validation_rollout_steps", 1)
+    )
+    if validation_rollout_steps < 1:
+        raise ValueError("validation_rollout_steps must be at least one.")
+    rollout_margin = float(
+        _cfg_get(
+            training_cfg,
+            "rollout_rmse_noninferiority_margin",
+            rmse_margin,
+        )
+    )
+    if rollout_margin < 0:
+        raise ValueError(
+            "rollout_rmse_noninferiority_margin must be nonnegative."
+        )
     residual_cfg = _cfg_get(training_cfg, "residual_decomposition", None)
     if bool(_cfg_get(residual_cfg, "enabled", False)):
         if not _cfg_get(training_cfg, "reference_dispersion_path", None):
@@ -180,6 +196,13 @@ def _resolve_alr_config(config):
             raise ValueError("residual_crps_weight must be nonnegative.")
         if int(_cfg_get(residual_cfg, "monitor_samples", 32)) < 2:
             raise ValueError("Residual monitoring requires at least two samples.")
+        mean_mode = str(
+            _cfg_get(residual_cfg, "mean_mode", "zero_latent")
+        ).strip().lower()
+        if mean_mode not in {"zero_latent", "sample_mean"}:
+            raise ValueError(
+                "residual_decomposition.mean_mode must be zero_latent or sample_mean."
+            )
     model_cfg_payload = _to_builtin(model_cfg)
     if not isinstance(model_cfg_payload, dict):
         raise TypeError("model.anchored_low_rank must resolve to a mapping.")
@@ -1128,10 +1151,27 @@ def main():
                         0.001,
                     )
                 ),
+                validation_rollout_steps=int(
+                    _cfg_get(alr_training_cfg, "validation_rollout_steps", 1)
+                ),
+                rollout_rmse_noninferiority_margin=float(
+                    _cfg_get(
+                        alr_training_cfg,
+                        "rollout_rmse_noninferiority_margin",
+                        _cfg_get(
+                            alr_training_cfg,
+                            "rmse_noninferiority_margin",
+                            0.001,
+                        ),
+                    )
+                ),
                 target_normalizer=normalizers.get("target"),
                 reference_dispersion=alr_reference_dispersion,
                 dispersion_penalty_weight=alr_dispersion_weight,
                 residual_decomposition_enabled=alr_residual_enabled,
+                residual_mean_mode=str(
+                    _cfg_get(alr_residual_cfg, "mean_mode", "zero_latent")
+                ),
                 mean_loss_weight=float(
                     _cfg_get(alr_residual_cfg, "mean_loss_weight", 1.0)
                 ),
