@@ -29,6 +29,8 @@ flood: &FLOOD
       adapter_learning_rate: 1.0e-4
       backbone_learning_rate: 1.0e-5
       rmse_noninferiority_margin: 0.001
+      validation_rollout_steps: 1
+      rollout_rmse_noninferiority_margin: 0.001
       k_train: 4
       k_validation: 5
       eval_member_chunk_size: 16
@@ -37,6 +39,7 @@ flood: &FLOOD
       reference_dispersion_path: "/scratch/jrj6wm/GINO_Model/alr_fgno_pilot/residual_pilot/reference_statistics_train.pt"
       residual_decomposition:
         enabled: true
+        mean_mode: zero_latent
         mean_loss_weight: 1.0
         residual_crps_weight: 1.0
         pooled_crps_weight: 0.0

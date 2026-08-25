@@ -29,6 +29,29 @@ _RUNS = {
         "eval_member_chunk_size": 4,
         "k_eval": 5,
     },
+    "residual_stability_smoke": {
+        "train_families": 2,
+        "validation_families": 2,
+        "warmup_epochs": 1,
+        "joint_epochs": 0,
+        "batch_size": 1,
+        "grad_accum_steps": 1,
+        "eval_member_chunk_size": 4,
+        "k_eval": 4,
+        "max_windows_per_family": 2,
+        "stability_mode": True,
+    },
+    "residual50_stability_epoch1": {
+        "train_families": 50,
+        "validation_families": 50,
+        "warmup_epochs": 1,
+        "joint_epochs": 0,
+        "batch_size": 8,
+        "grad_accum_steps": 2,
+        "eval_member_chunk_size": 4,
+        "k_eval": 5,
+        "stability_mode": True,
+    },
     "n150": {"train_families": 150, "validation_families": 50},
     "full450": {"train_families": 450, "validation_families": 50},
 }
@@ -78,6 +101,23 @@ def render_config(*, base: Path, output: Path, run_dir: Path, run_kind: str) -> 
     training["eval_member_chunk_size"] = int(
         spec.get("eval_member_chunk_size", training.get("eval_member_chunk_size", 4))
     )
+    if spec.get("stability_mode", False):
+        residual = training["residual_decomposition"]
+        residual["mean_mode"] = "sample_mean"
+        residual["mean_loss_weight"] = 0.1
+        residual["residual_crps_weight"] = 1.0
+        training["adapter_learning_rate"] = 2.0e-5
+        training["backbone_learning_rate"] = 0.0
+        training["k_train"] = 4
+        training["validation_rollout_steps"] = 2
+        training["rollout_rmse_noninferiority_margin"] = 0.001
+        flood["model"]["anchored_low_rank"]["anchor_penalty_weight"] = 1.0e-2
+        flood["opt"]["ar_finetune_start_epoch"] = 0
+        flood["opt"]["ar_rollout_steps"] = 2
+        flood["opt"]["ar_curriculum_start_steps"] = 2
+        flood["opt"]["ar_curriculum_epochs_per_step"] = 0
+        flood["opt"]["ar_gradient_mode"] = "truncated"
+        flood["opt"]["ar_truncation_steps"] = 1
     flood["checkpoint"]["save_dir"] = str(run_dir / "checkpoints")
     flood["checkpoint"]["resume_from_dir"] = None
     flood["rollout"]["out_dir"] = str(run_dir / "rollout")

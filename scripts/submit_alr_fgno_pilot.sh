@@ -2,11 +2,11 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "Usage: $0 {smoke|pilot50|residual50_epoch1|n150|full450} [--prepare-only]" >&2
+  echo "Usage: $0 {smoke|pilot50|residual50_epoch1|residual_stability_smoke|residual50_stability_epoch1|n150|full450} [--prepare-only]" >&2
   exit 2
 fi
 RUN_KIND="$1"
-[[ " smoke pilot50 residual50_epoch1 n150 full450 " == *" ${RUN_KIND} "* ]] || {
+[[ " smoke pilot50 residual50_epoch1 residual_stability_smoke residual50_stability_epoch1 n150 full450 " == *" ${RUN_KIND} "* ]] || {
   echo "Unknown run kind: ${RUN_KIND}" >&2
   exit 2
 }
@@ -41,6 +41,8 @@ fi
 WALLTIME="24:00:00"
 if [[ "${RUN_KIND}" == "smoke" ]]; then WALLTIME="02:00:00"; fi
 if [[ "${RUN_KIND}" == "residual50_epoch1" ]]; then WALLTIME="10:00:00"; fi
+if [[ "${RUN_KIND}" == "residual_stability_smoke" ]]; then WALLTIME="04:00:00"; fi
+if [[ "${RUN_KIND}" == "residual50_stability_epoch1" ]]; then WALLTIME="16:00:00"; fi
 JOB_ID="$(sbatch --parsable \
   --time="${WALLTIME}" \
   --export=ALL,PROJECT_DIR="${PROJECT_DIR}",ALR_CONFIG_PATH="${CONFIG_PATH}",ALR_RUN_DIR="${RUN_DIR}",ALR_EXPECTED_COMMIT="${FULL_SHA}" \
